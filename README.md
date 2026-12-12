@@ -2,7 +2,18 @@
 Backend for flipper-pc-monitor written in Rust
 
 **[This backend is for PC Monitor app](https://github.com/TheSainEyereg/flipper-pc-monitor)**  
-Please note that GPU info is only displayed on Nvidia cards
+Sends CPU, RAM, GPU/VRAM and network (download/upload) usage.
+
+GPU info is supported on:
+- **Nvidia** (Windows and Linux) via `nvidia-smi`, which ships with the driver
+- **AMD on Linux** via the `amdgpu` kernel driver (`/sys/class/drm/card*/device`)
+
+AMD on Windows/macOS and Intel GPUs are not supported yet.
+
+To check what will be sent without a Flipper, run with `--dry-run`:
+```
+flipper-pc-monitor-backend --dry-run
+```
 
 ### ⚠️ For Linux users:
 If you receive the `Failed to connect to Flipper: Service discovery timed out`, then you need manually run `bluetoothctl` and pair your flipper to your PC.
