@@ -5,6 +5,8 @@ use std::collections::HashMap;
 use std::error::Error;
 
 mod flipper_manager;
+#[cfg(windows)]
+mod gpu_windows;
 mod helpers;
 mod system_info;
 

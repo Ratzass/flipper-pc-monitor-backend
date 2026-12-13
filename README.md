@@ -6,9 +6,10 @@ Sends CPU, RAM, GPU/VRAM and network (download/upload) usage.
 
 GPU info is supported on:
 - **Nvidia** (Windows and Linux) via `nvidia-smi`, which ships with the driver
+- **Any GPU on Windows 10/11** (AMD, Intel, Nvidia) via the same performance counters Task Manager uses
 - **AMD on Linux** via the `amdgpu` kernel driver (`/sys/class/drm/card*/device`)
 
-AMD on Windows/macOS and Intel GPUs are not supported yet.
+macOS and Intel GPUs on Linux are not supported yet.
 
 To check what will be sent without a Flipper, run with `--dry-run`:
 ```

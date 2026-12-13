@@ -339,6 +339,7 @@ dependencies = [
  "sysinfo",
  "tokio",
  "uuid",
+ "windows 0.52.0",
  "xmltojson",
 ]
 

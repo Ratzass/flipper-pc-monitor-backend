@@ -186,6 +186,11 @@ impl GpuInfo {
         if let Some(info) = Self::get_amd_linux_info().await {
             return Some(info);
         }
+        // Any vendor on Windows, through Task Manager's counters
+        #[cfg(windows)]
+        if let Some(info) = crate::gpu_windows::get_gpu_info() {
+            return Some(info);
+        }
         None
     }
 
