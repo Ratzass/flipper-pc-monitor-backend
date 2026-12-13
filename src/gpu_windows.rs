@@ -26,10 +26,24 @@ struct PdhGpu {
     query: isize,
     engine_counter: isize,
     memory_counter: isize,
+    shared_counter: isize,
     /// Text that identifies our adapter in counter instance names,
     /// e.g. "luid_0x00000000_0x0000d1a3"
     luid: String,
     vram_total: u64,
+    /// Integrated GPUs have only a tiny "dedicated" carve-out (often 128 MB)
+    /// and really use shared system RAM, so count shared memory for them.
+    integrated: bool,
+}
+
+/// Below this much dedicated VRAM an adapter is treated as integrated.
+const INTEGRATED_LIMIT: u64 = 1024 * 1024 * 1024;
+
+struct Adapter {
+    name: String,
+    luid: String,
+    dedicated: u64,
+    shared: u64,
 }
 
 // PDH handles are plain numbers and only used behind the Mutex.
@@ -37,11 +51,12 @@ unsafe impl Send for PdhGpu {}
 
 static STATE: OnceLock<Mutex<Option<PdhGpu>>> = OnceLock::new();
 
-/// Finds the adapter with the most dedicated VRAM: (luid text, VRAM bytes).
-fn main_adapter() -> Option<(String, u64)> {
+fn adapters() -> Vec<Adapter> {
+    let mut list = Vec::new();
     unsafe {
-        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut best: Option<(String, u64)> = None;
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else {
+            return list;
+        };
         let mut i = 0;
         while let Ok(adapter) = factory.EnumAdapters1(i) {
             i += 1;
@@ -52,22 +67,48 @@ fn main_adapter() -> Option<(String, u64)> {
             if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
                 continue; // "Microsoft Basic Render Driver"
             }
-            let vram = desc.DedicatedVideoMemory as u64;
-            if best.as_ref().map_or(true, |(_, b)| vram > *b) {
-                let luid = format!(
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
+            list.push(Adapter {
+                name: String::from_utf16_lossy(&desc.Description[..len]),
+                luid: format!(
                     "luid_0x{:08x}_0x{:08x}",
                     desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
-                );
-                best = Some((luid, vram));
-            }
+                ),
+                dedicated: desc.DedicatedVideoMemory as u64,
+                shared: desc.SharedSystemMemory as u64,
+            });
         }
-        best
     }
+    list
+}
+
+/// Text for `--dry-run`, so it is easy to see which GPU was picked.
+pub fn describe_adapters() -> String {
+    adapters()
+        .iter()
+        .map(|a| {
+            format!(
+                "{} (dedicated {} MB, shared {} MB)",
+                a.name,
+                a.dedicated / 1024 / 1024,
+                a.shared / 1024 / 1024
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 impl PdhGpu {
     fn new() -> Option<Self> {
-        let (luid, vram_total) = main_adapter()?;
+        // The adapter with the most dedicated VRAM is the discrete card if there is one
+        let main = adapters().into_iter().max_by_key(|a| a.dedicated)?;
+        let integrated = main.dedicated < INTEGRATED_LIMIT;
+        let luid = main.luid;
+        let vram_total = if integrated {
+            main.dedicated + main.shared
+        } else {
+            main.dedicated
+        };
         unsafe {
             let mut query = 0isize;
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 {
@@ -75,6 +116,7 @@ impl PdhGpu {
             }
             let mut engine_counter = 0isize;
             let mut memory_counter = 0isize;
+            let mut shared_counter = 0isize;
             if PdhAddEnglishCounterW(
                 query,
                 w!("\\GPU Engine(*)\\Utilization Percentage"),
@@ -91,14 +133,24 @@ impl PdhGpu {
                 0,
                 &mut memory_counter,
             );
+            if integrated {
+                let _ = PdhAddEnglishCounterW(
+                    query,
+                    w!("\\GPU Adapter Memory(*)\\Shared Usage"),
+                    0,
+                    &mut shared_counter,
+                );
+            }
             // Load is a rate: it needs a first sample to compare against
             PdhCollectQueryData(query);
             Some(PdhGpu {
                 query,
                 engine_counter,
                 memory_counter,
+                shared_counter,
                 luid,
                 vram_total,
+                integrated,
             })
         }
     }
@@ -164,7 +216,11 @@ impl PdhGpu {
         }
         let load = per_engine.values().cloned().fold(0.0, f64::max).min(100.0);
 
-        let vram_used: f64 = Self::read(self.memory_counter)
+        let mut memory = Self::read(self.memory_counter);
+        if self.integrated {
+            memory.extend(Self::read(self.shared_counter));
+        }
+        let vram_used: f64 = memory
             .into_iter()
             .filter(|(name, _)| name.contains(&self.luid))
             .map(|(_, v)| v)

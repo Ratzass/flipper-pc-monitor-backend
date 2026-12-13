@@ -59,6 +59,8 @@ async fn reconnect_thread(central: Adapter, id: PeripheralId) {
 }
 
 async fn dry_run() -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    println!("GPUs: {}", gpu_windows::describe_adapters());
     let mut system_info = sysinfo::System::new_all();
     let mut network_state = system_info::NetworkState::new();
     loop {
