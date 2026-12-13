@@ -2,7 +2,11 @@
 Backend for flipper-pc-monitor written in Rust
 
 **[This backend is for PC Monitor app](https://github.com/TheSainEyereg/flipper-pc-monitor)**  
-Sends CPU, RAM, GPU/VRAM and network (download/upload) usage.
+Sends CPU, RAM, GPU/VRAM and network (download/upload) usage, plus CPU and GPU temperature.
+
+Temperature sources:
+- CPU: system sensors on Linux/macOS; on Windows the ACPI thermal zone counter (no admin needed, but it is a motherboard sensor and may react slowly)
+- GPU: `nvidia-smi`, `amdgpu` hwmon on Linux, and the driver query Task Manager uses on Windows (usually discrete GPUs only)
 
 GPU info is supported on:
 - **Nvidia** (Windows and Linux) via `nvidia-smi`, which ships with the driver

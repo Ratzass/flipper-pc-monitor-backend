@@ -30,6 +30,7 @@ struct PdhGpu {
     /// Text that identifies our adapter in counter instance names,
     /// e.g. "luid_0x00000000_0x0000d1a3"
     luid: String,
+    raw_luid: Luid,
     vram_total: u64,
     /// Integrated GPUs have only a tiny "dedicated" carve-out (often 128 MB)
     /// and really use shared system RAM, so count shared memory for them.
@@ -42,6 +43,7 @@ const INTEGRATED_LIMIT: u64 = 1024 * 1024 * 1024;
 struct Adapter {
     name: String,
     luid: String,
+    raw_luid: Luid,
     dedicated: u64,
     shared: u64,
 }
@@ -70,6 +72,10 @@ fn adapters() -> Vec<Adapter> {
             let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(128);
             list.push(Adapter {
                 name: String::from_utf16_lossy(&desc.Description[..len]),
+                raw_luid: Luid {
+                    low: desc.AdapterLuid.LowPart,
+                    high: desc.AdapterLuid.HighPart,
+                },
                 luid: format!(
                     "luid_0x{:08x}_0x{:08x}",
                     desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart
@@ -104,6 +110,7 @@ impl PdhGpu {
         let main = adapters().into_iter().max_by_key(|a| a.dedicated)?;
         let integrated = main.dedicated < INTEGRATED_LIMIT;
         let luid = main.luid;
+        let raw_luid = main.raw_luid;
         let vram_total = if integrated {
             main.dedicated + main.shared
         } else {
@@ -149,14 +156,22 @@ impl PdhGpu {
                 memory_counter,
                 shared_counter,
                 luid,
+                raw_luid,
                 vram_total,
                 integrated,
             })
         }
     }
 
-    /// All instances of a counter as (instance name, value).
     fn read(counter: isize) -> Vec<(String, f64)> {
+        read_counter(counter)
+    }
+}
+
+/// All instances of a PDH counter as (lowercase instance name, value).
+/// The query must have been collected just before.
+pub fn read_counter(counter: isize) -> Vec<(String, f64)> {
+    {
         if counter == 0 {
             return Vec::new();
         }
@@ -192,7 +207,9 @@ impl PdhGpu {
                 .collect()
         }
     }
+}
 
+impl PdhGpu {
     fn sample(&mut self) -> Option<GpuInfo> {
         unsafe {
             if PdhCollectQueryData(self.query) != 0 {
@@ -231,6 +248,7 @@ impl PdhGpu {
             // Rest of the code expects MiB, same as nvidia-smi
             vram_max: self.vram_total / 1024 / 1024,
             vram_used: vram_used as u64 / 1024 / 1024,
+            temperature: d3dkmt_temperature(self.raw_luid),
         })
     }
 }
@@ -238,4 +256,79 @@ impl PdhGpu {
 pub fn get_gpu_info() -> Option<GpuInfo> {
     let state = STATE.get_or_init(|| Mutex::new(PdhGpu::new()));
     state.lock().ok()?.as_mut()?.sample()
+}
+
+// ---------------------------------------------------------------------------
+// GPU temperature: the same driver query Task Manager uses (WDDM 2.4+).
+// Mostly available for discrete cards; integrated GPUs usually don't report it.
+// Declared by hand because these kernel-thunk calls are not in the `windows`
+// crate features we use. Layouts follow d3dkmthk.h.
+
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct Luid {
+    low: u32,
+    high: i32,
+}
+
+#[repr(C)]
+struct OpenAdapterFromLuid {
+    luid: Luid,
+    adapter: u32,
+}
+
+#[repr(C)]
+struct QueryAdapterInfo {
+    adapter: u32,
+    kind: u32,
+    data: *mut core::ffi::c_void,
+    size: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct AdapterPerfData {
+    physical_adapter_index: u32,
+    memory_frequency: u64,
+    max_memory_frequency: u64,
+    max_memory_frequency_oc: u64,
+    memory_bandwidth: u64,
+    pcie_bandwidth: u64,
+    fan_rpm: u32,
+    power: u32,
+    /// tenths of a degree Celsius
+    temperature: u32,
+    power_state_override: u8,
+}
+
+const KMTQAITYPE_ADAPTERPERFDATA: u32 = 62;
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn D3DKMTOpenAdapterFromLuid(args: *mut OpenAdapterFromLuid) -> i32;
+    fn D3DKMTQueryAdapterInfo(args: *const QueryAdapterInfo) -> i32;
+    fn D3DKMTCloseAdapter(adapter: *const u32) -> i32;
+}
+
+fn d3dkmt_temperature(luid: Luid) -> Option<f32> {
+    unsafe {
+        let mut open = OpenAdapterFromLuid { luid, adapter: 0 };
+        if D3DKMTOpenAdapterFromLuid(&mut open) != 0 {
+            return None;
+        }
+        let mut perf = AdapterPerfData::default();
+        let query = QueryAdapterInfo {
+            adapter: open.adapter,
+            kind: KMTQAITYPE_ADAPTERPERFDATA,
+            data: &mut perf as *mut _ as *mut core::ffi::c_void,
+            size: core::mem::size_of::<AdapterPerfData>() as u32,
+        };
+        let status = D3DKMTQueryAdapterInfo(&query);
+        D3DKMTCloseAdapter(&open.adapter);
+        if status != 0 {
+            return None;
+        }
+        let t = perf.temperature as f32 / 10.0;
+        (t > 1.0 && t < 150.0).then_some(t)
+    }
 }

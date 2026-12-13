@@ -1,4 +1,5 @@
-use crate::helpers::{avg_vecu32, nvd_r2u64, pack_speed, pop_4u8, NET_SPEED_UNAVAILABLE};
+use crate::helpers::{avg_vecu32, nvd_r2u64, pack_speed, pop_3u8, NET_SPEED_UNAVAILABLE};
+use crate::temperature::{pack_temp, CpuTemp};
 use serde::Serialize;
 use std::time::Instant;
 use sysinfo::{MemoryRefreshKind, Networks};
@@ -9,11 +10,13 @@ typedef struct {
     uint8_t cpu_usage;
     uint16_t ram_max;
     uint8_t ram_usage;
-    char ram_unit[4];
+    char ram_unit[3];
+    uint8_t cpu_temp; // °C, 0 = not available
     uint8_t gpu_usage;
     uint16_t vram_max;
     uint8_t vram_usage;
-    char vram_unit[4];
+    char vram_unit[3];
+    uint8_t gpu_temp; // °C, 0 = not available
     uint16_t net_rx; // packed speed, see helpers::pack_speed
     uint16_t net_tx; // packed speed, see helpers::pack_speed
 } DataStruct;
@@ -22,6 +25,10 @@ Total size is 20 bytes, which is exactly what fits into one BLE packet
 with the default ATT MTU (23 - 3 bytes of header), so the packet never has
 to be split. New fields are only ever appended at the end, so older
 Flipper apps can still recognise the first 16 bytes.
+
+Temperatures live in the last byte of the old 4-byte unit strings. Units are
+at most 2 letters ("GB"), so that byte used to be always 0: old Flipper apps
+still read the unit correctly, and 0 from old backends means "no data".
 */
 
 #[derive(Serialize, Debug, Clone)]
@@ -29,11 +36,13 @@ pub struct SystemInfo {
     pub cpu_usage: u8,
     pub ram_max: u16,
     pub ram_usage: u8,
-    pub ram_unit: [u8; 4],
+    pub ram_unit: [u8; 3],
+    pub cpu_temp: u8,
     pub gpu_usage: u8,
     pub vram_max: u16,
     pub vram_usage: u8,
-    pub vram_unit: [u8; 4],
+    pub vram_unit: [u8; 3],
+    pub gpu_temp: u8,
     pub net_rx: u16,
     pub net_tx: u16,
 }
@@ -112,6 +121,7 @@ impl SystemInfo {
     pub async fn get_system_info(
         system_info: &mut sysinfo::System,
         network_state: &mut NetworkState,
+        cpu_temp: &mut CpuTemp,
     ) -> Self {
         // Need to refresh only CPU and RAM => big boost when combined with reusing system_info
         // system_info.refresh_all();
@@ -148,7 +158,8 @@ impl SystemInfo {
             // cpu_usage: system_info.cpus().first().unwrap().cpu_usage() as u8,
             ram_max: (ram_max as f64 / u64::pow(base, ram_exp) as f64 * 10.0) as u16,
             ram_usage: (system_info.used_memory() as f64 / ram_max as f64 * 100.0) as u8,
-            ram_unit: pop_4u8(Self::get_unit(ram_exp).as_bytes()),
+            ram_unit: pop_3u8(Self::get_unit(ram_exp).as_bytes()),
+            cpu_temp: pack_temp(cpu_temp.read()),
             gpu_usage: match &gpu_info {
                 Some(gi) => gi.gpu_usage as u8,
                 None => u8::MAX,
@@ -162,7 +173,8 @@ impl SystemInfo {
                 }
                 None => u8::MAX,
             },
-            vram_unit: pop_4u8(Self::get_unit(vram_exp).as_bytes()),
+            vram_unit: pop_3u8(Self::get_unit(vram_exp).as_bytes()),
+            gpu_temp: pack_temp(gpu_info.as_ref().and_then(|gi| gi.temperature)),
             net_rx,
             net_tx,
         }
@@ -174,6 +186,8 @@ pub struct GpuInfo {
     pub gpu_usage: u64,
     pub vram_max: u64,
     pub vram_used: u64,
+    /// °C, if the driver reports it
+    pub temperature: Option<f32>,
 }
 
 impl GpuInfo {
@@ -225,12 +239,24 @@ impl GpuInfo {
             };
             let vram_max = read_u64(dev.join("mem_info_vram_total")).await.unwrap_or(0);
             let vram_used = read_u64(dev.join("mem_info_vram_used")).await.unwrap_or(0);
+            // device/hwmon/hwmonN/temp1_input is the GPU edge temperature
+            // in thousandths of a degree
+            let mut temperature = None;
+            if let Ok(mut hw) = tokio::fs::read_dir(dev.join("hwmon")).await {
+                while let Ok(Some(entry)) = hw.next_entry().await {
+                    if let Some(t) = read_u64(entry.path().join("temp1_input")).await {
+                        temperature = Some(t as f32 / 1000.0);
+                        break;
+                    }
+                }
+            }
             // Integrated GPUs report tiny "VRAM" carve-outs; still fine to show.
             return Some(GpuInfo {
                 gpu_usage,
                 // Rest of the code expects MiB, same as nvidia-smi
                 vram_max: vram_max / 1024 / 1024,
                 vram_used: vram_used / 1024 / 1024,
+                temperature,
             });
         }
         None
@@ -267,10 +293,15 @@ impl GpuInfo {
                     return None;
                 };
 
+                // "45 C"
+                let temperature =
+                    nvd_r2u64(g["temperature"]["gpu_temp"].to_string()).map(|t| t as f32);
+
                 Some(GpuInfo {
                     gpu_usage,
                     vram_max,
                     vram_used,
+                    temperature,
                 })
             }
             Err(_) => None,

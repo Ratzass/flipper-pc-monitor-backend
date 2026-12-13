@@ -2,8 +2,9 @@ pub fn avg_vecu32(v: Vec<u32>) -> u32 {
     v.iter().sum::<u32>() / v.len() as u32
 }
 
-pub fn pop_4u8(barry: &[u8]) -> [u8; 4] {
-    [barry, &[0, 0, 0, 0]].concat()[0..4].try_into().unwrap()
+/// Unit text padded with zeros to 3 bytes ("GB" -> b"GB\0")
+pub fn pop_3u8(barry: &[u8]) -> [u8; 3] {
+    [barry, &[0, 0, 0]].concat()[0..3].try_into().unwrap()
 }
 
 pub fn nvd_r2u64(res: String) -> Option<u64> {
@@ -77,11 +78,13 @@ mod tests {
             cpu_usage: 0,
             ram_max: 0,
             ram_usage: 0,
-            ram_unit: [0; 4],
+            ram_unit: [0; 3],
+            cpu_temp: 0,
             gpu_usage: 0,
             vram_max: 0,
             vram_usage: 0,
-            vram_unit: [0; 4],
+            vram_unit: [0; 3],
+            gpu_temp: 0,
             net_rx: 0,
             net_tx: 0,
         };
