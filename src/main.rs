@@ -5,8 +5,11 @@ use std::collections::HashMap;
 use std::error::Error;
 
 mod flipper_manager;
+#[cfg(windows)]
+mod gpu_windows;
 mod helpers;
 mod system_info;
+mod temperature;
 
 async fn data_sender(flipper: Peripheral) {
     let id = flipper.id();
@@ -24,8 +27,15 @@ async fn data_sender(flipper: Peripheral) {
 
     // Reuse system variable in loop (small performance and RAM boost)
     let mut system_info = sysinfo::System::new_all();
+    let mut network_state = system_info::NetworkState::new();
+    let mut cpu_temp = temperature::CpuTemp::new();
     loop {
-        let systeminfo = system_info::SystemInfo::get_system_info(&mut system_info).await;
+        let systeminfo = system_info::SystemInfo::get_system_info(
+            &mut system_info,
+            &mut network_state,
+            &mut cpu_temp,
+        )
+        .await;
         let systeminfo_bytes = bincode::serialize(&systeminfo).unwrap();
         // println!("Writing {:?} to Flipper", systeminfo_bytes);
 
@@ -54,9 +64,63 @@ async fn reconnect_thread(central: Adapter, id: PeripheralId) {
     }
 }
 
+async fn dry_run() -> Result<(), Box<dyn Error>> {
+    #[cfg(windows)]
+    println!("GPUs: {}", gpu_windows::describe_adapters());
+    let mut system_info = sysinfo::System::new_all();
+    let mut network_state = system_info::NetworkState::new();
+    let mut cpu_temp = temperature::CpuTemp::new();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let info = system_info::SystemInfo::get_system_info(
+            &mut system_info,
+            &mut network_state,
+            &mut cpu_temp,
+        )
+        .await;
+        let bytes = bincode::serialize(&info).unwrap();
+        // 255 means "not available"
+        // 0 means "not available"
+        let temp = |t: u8| {
+            if t == 0 {
+                "--°C".to_owned()
+            } else {
+                format!("{}°C", t)
+            }
+        };
+        let pct = |v: u8| {
+            if v > 100 {
+                "n/a".to_owned()
+            } else {
+                format!("{}%", v)
+            }
+        };
+        println!(
+            "CPU {} {} | RAM {} of {:.1} | GPU {} {} | VRAM {} | NET down {} up {} | {} bytes: {:02X?}",
+            pct(info.cpu_usage),
+            temp(info.cpu_temp),
+            pct(info.ram_usage),
+            info.ram_max as f64 / 10.0,
+            pct(info.gpu_usage),
+            temp(info.gpu_temp),
+            pct(info.vram_usage),
+            helpers::format_speed(info.net_rx),
+            helpers::format_speed(info.net_tx),
+            bytes.len(),
+            bytes
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     pretty_env_logger::init();
+
+    // `--dry-run`: print the stats that would be sent, without Bluetooth.
+    // Handy to check that CPU/GPU/RAM/NET are read correctly on your PC.
+    if std::env::args().any(|a| a == "--dry-run") {
+        return dry_run().await;
+    }
     // std::env::set_var("RUST_BACKTRACE", "full");
 
     let manager = Manager::new().await?;
